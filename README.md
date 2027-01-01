@@ -18,8 +18,34 @@ standard hwmon interface, so it works with tools like
 |---|---|---|---|
 | Precision T5610 | A17 | 7.0 (Ubuntu) | Tested on one machine with two CPUs |
 
-The new functions are only enabled on exactly this model and BIOS version. On other machines the
-driver behaves like the stock one. Please do not add other models just by guessing.
+The new functions are only enabled automatically on tested models and BIOS versions. On other
+machines the driver behaves like the stock one and does not make any additional firmware calls.
+
+### Trying an untested machine
+
+`force_rpm_control=1` ignores the list of tested machines. It does **not** skip the compatibility
+checks, which make sure that:
+
+- the firmware itself reports that it supports target speeds and the automatic mode
+- all fans report plausible low and maximum speeds in RPM
+- the fans are in automatic mode when the driver is loaded
+- the CPU has a package temperature sensor (Intel only) and all CPU temperatures can be read
+
+Passing them does not prove that the fans behave as expected. Stop other fan control software and try
+one fan with a target that expires by itself, while watching the speeds and temperatures:
+
+```sh
+sudo rmmod dell_smm_hwmon
+sudo modprobe dell-smm-hwmon force_rpm_control=1
+sudo dmesg | grep dell_smm              # tells the reason if a check failed
+H=$(dirname $(grep -lx dell_smm /sys/class/hwmon/hwmon*/name))
+echo 2000 | sudo tee $H/fan1_target     # returns to automatic after 30 seconds
+watch -n1 "cat $H/fan*_input"
+```
+
+If the speed does not get close to the target, or the fans do not return to automatic, do not use it.
+Only make the option permanent after testing all fans. Please open an issue with the result, the
+model, the BIOS version and the `dmesg` output, so that the machine can be added to the list.
 
 ## Interface
 
@@ -48,7 +74,7 @@ Overheating was tested on real hardware with a lowered limit. The handling of se
 only tested in a simulation, and suspend was not tested. The GPU temperature is not monitored by the
 driver. Nothing of this helps if the kernel itself crashes or hangs.
 
-Module parameters: `rpm_max_temp` (50-85, default 80) and `rpm_timeout` (5-300, default 30).
+Module parameters: `force_rpm_control` (default 0), `rpm_max_temp` (50-85, default 80) and `rpm_timeout` (5-300, default 30).
 
 ## Installation
 

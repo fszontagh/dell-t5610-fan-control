@@ -22,6 +22,12 @@ It is the normal Dell SMM "set fan" call with an additional mode:
 
 `ax` is `0` on success and `0xffff` on failure.
 
+## Checking for support
+
+`eax` = `0xf0a3` with the mode in bits 0-7 and the function (`0x01` for set fan) in bits 8-15 of `ebx`
+returns `1` in `ax` if the firmware supports this combination, otherwise `0`. It does not change
+anything.
+
 ## Behavior
 
 - The embedded controller regulates the fan to the target speed by itself.

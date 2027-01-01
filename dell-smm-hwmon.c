@@ -60,6 +60,7 @@
 #define I8K_SMM_GET_NOM_SPEED	0x04a3
 #define I8K_SMM_GET_TEMP	0x10a3
 #define I8K_SMM_GET_TEMP_TYPE	0x11a3
+#define I8K_SMM_IS_SUPPORTED	0xf0a3
 #define I8K_SMM_GET_DELL_SIG1	0xfea3
 #define I8K_SMM_GET_DELL_SIG2	0xffa3
 
@@ -167,6 +168,10 @@ MODULE_PARM_DESC(fan_mult, "Factor to multiply fan speed with (default: autodete
 static uint fan_max;
 module_param(fan_max, uint, 0);
 MODULE_PARM_DESC(fan_max, "Maximum configurable fan speed (default: autodetect)");
+
+static bool force_rpm_control;
+module_param_unsafe(force_rpm_control, bool, 0);
+MODULE_PARM_DESC(force_rpm_control, "Allow RPM based fan control on untested machines if all compatibility checks pass (default: 0)");
 
 static uint rpm_timeout = 30;
 module_param(rpm_timeout, uint, 0644);
@@ -819,28 +824,74 @@ static void dell_smm_rpm_stop(void *param)
 	mutex_unlock(&data->i8k_mutex);
 }
 
-static bool dell_smm_rpm_usable(const struct dell_smm_data *data)
+/* Ask the firmware if it implements a mode of a function, this does not change anything */
+static bool i8k_is_supported(const struct dell_smm_data *data, u8 function, u8 mode)
 {
+	struct smm_regs regs = {
+		.eax = I8K_SMM_IS_SUPPORTED,
+		.ebx = mode | (function << 8),
+	};
+
+	return !dell_smm_call(data->ops, &regs) && (regs.eax & 0xffff) == 1;
+}
+
+/*
+ * Check everything the RPM based fan control and its safety functions depend on.
+ * Returns the reason if it cannot be used.
+ */
+static const char *dell_smm_rpm_check(const struct dell_smm_data *data)
+{
+	const u8 function = I8K_SMM_SET_FAN >> 8;
 	const int *nominal;
+	bool found = false;
 	int i;
 
-	/* The firmware of supported machines always uses RPM without a multiplier */
-	if (!rpm_control_supported || disallow_fan_support || data->ops != &i8k_smm_ops ||
-	    data->i8k_fan_max < I8K_FAN_HIGH || data->i8k_fan_mult != 1 ||
-	    !boot_cpu_has(X86_FEATURE_PTS))
-		return false;
+	if (disallow_fan_support)
+		return "fan support is disabled";
+
+	if (data->ops != &i8k_smm_ops)
+		return "firmware does not use legacy SMM calls";
+
+	if (!boot_cpu_has(X86_FEATURE_PTS))
+		return "CPU has no package temperature sensor";
+
+	/* Such machines do not use I8K_FAN_AUTO for the automatic mode */
+	if (auto_fan)
+		return "machine uses a different automatic mode";
+
+	if (!i8k_is_supported(data, function, I8K_FAN_MODE_RPM) ||
+	    !i8k_is_supported(data, function, I8K_FAN_AUTO))
+		return "firmware does not support it";
+
+	/* A firmware which claims to support everything cannot be trusted */
+	if (i8k_is_supported(data, function, I8K_FAN_MODE_RPM + 1))
+		return "firmware gives implausible answers";
+
+	if (data->i8k_fan_max < I8K_FAN_HIGH || data->i8k_fan_mult != 1)
+		return "fan speeds are not reported in RPM";
 
 	for (i = 0; i < DELL_SMM_NO_FANS; i++) {
 		if (!data->fan[i])
 			continue;
 
+		found = true;
 		nominal = data->fan_nominal_speed[i];
 		if (!nominal || nominal[I8K_FAN_LOW] <= 0 ||
 		    nominal[I8K_FAN_HIGH] <= nominal[I8K_FAN_LOW])
-			return false;
+			return "fan speed limits are unknown";
+
+		/* Without this it is unknown if I8K_FAN_AUTO is really the automatic mode */
+		if (!rpm_control_supported && i8k_get_fan_status(data, i) != I8K_FAN_AUTO)
+			return "fans are not in automatic mode";
 	}
 
-	return dell_smm_rpm_cpu_temp(data) >= 0;
+	if (!found)
+		return "no fans found";
+
+	if (dell_smm_rpm_cpu_temp(data) < 0)
+		return "CPU temperature is unavailable";
+
+	return NULL;
 }
 
 /* The fans might have been left in manual mode by a crashed kernel */
@@ -1577,6 +1628,7 @@ static int dell_smm_init_hwmon(struct device *dev)
 {
 	struct dell_smm_data *data = dev_get_drvdata(dev);
 	struct device *dell_smm_hwmon_dev;
+	const char *reason;
 	int state, err;
 	u8 i;
 
@@ -1633,15 +1685,22 @@ static int dell_smm_init_hwmon(struct device *dev)
 		}
 	}
 
-	if (dell_smm_rpm_usable(data)) {
-		err = devm_add_action_or_reset(dev, dell_smm_rpm_stop, data);
-		if (err < 0)
-			return err;
+	if (rpm_control_supported || force_rpm_control) {
+		reason = dell_smm_rpm_check(data);
+		if (reason) {
+			dev_warn(dev, "Cannot set fan target speeds: %s\n", reason);
+		} else {
+			err = devm_add_action_or_reset(dev, dell_smm_rpm_stop, data);
+			if (err < 0)
+				return err;
 
-		data->rpm_control = true;
-		dell_smm_rpm_init(data);
-		dev_info(dev, "Enabling support for setting fan target speeds\n");
+			data->rpm_control = true;
+			dell_smm_rpm_init(data);
+			dev_info(dev, "Enabling support for setting fan target speeds%s\n",
+				 rpm_control_supported ? "" : " on an untested machine");
+		}
 	}
+
 
 	dell_smm_hwmon_dev = devm_hwmon_device_register_with_info(dev, "dell_smm", data,
 								  &dell_smm_chip_info, NULL);
