@@ -1,0 +1,15 @@
+*.o
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+__pycache__/
+
+# Never commit vendor firmware
+*.bin
+*.rom
+*.exe
+*.efi

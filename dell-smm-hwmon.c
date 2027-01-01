@@ -8,6 +8,9 @@
  * Copyright (C) 2011  Jean Delvare <jdelvare@suse.de>
  * Copyright (C) 2013, 2014  Guenter Roeck <linux@roeck-us.net>
  * Copyright (C) 2014, 2015  Pali Rohár <pali@kernel.org>
+ *
+ * Modified in January 2027: RPM based fan control for the Dell Precision T5610.
+ * This is not the version shipped with the Linux kernel.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -23,23 +26,30 @@
 #include <linux/hwmon.h>
 #include <linux/init.h>
 #include <linux/kconfig.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/string.h>
 #include <linux/thermal.h>
+#include <linux/topology.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/wmi.h>
+#include <linux/workqueue.h>
 
 #include <linux/i8k.h>
 #include <linux/unaligned.h>
+
+#include <asm/cpufeature.h>
+#include <asm/msr.h>
 
 #define I8K_SMM_FN_STATUS	0x0025
 #define I8K_SMM_POWER_STATUS	0x0069
@@ -59,6 +69,12 @@
 #define I8K_FAN_MULT		30
 #define I8K_FAN_RPM_THRESHOLD	1000
 #define I8K_MAX_TEMP		127
+
+/* Fan mode for I8K_SMM_SET_FAN which takes a target speed (in RPM) in ecx */
+#define I8K_FAN_MODE_RPM	0x83
+#define I8K_TEMP_TYPE_CPU	0
+#define DELL_SMM_RPM_POLL	(2 * HZ)
+#define DELL_SMM_RPM_HYST	5
 
 #define I8K_FN_NONE		0x00
 #define I8K_FN_UP		0x01
@@ -95,6 +111,7 @@ struct dell_smm_ops {
 
 struct dell_smm_data {
 	struct mutex i8k_mutex; /* lock for sensors writes */
+	struct device *dev;
 	char bios_version[4];
 	char bios_machineid[16];
 	uint i8k_fan_mult;
@@ -104,6 +121,13 @@ struct dell_smm_data {
 	bool fan[DELL_SMM_NO_FANS];
 	int fan_type[DELL_SMM_NO_FANS];
 	int *fan_nominal_speed[DELL_SMM_NO_FANS];
+	bool rpm_control;
+	bool rpm_manual; /* firmware does not control the fans by itself */
+	bool rpm_tripped;
+	int rpm_target[DELL_SMM_NO_FANS]; /* 0 if fan is not under RPM control */
+	bool rpm_timed[DELL_SMM_NO_FANS]; /* target expires unless refreshed */
+	unsigned long rpm_deadline;
+	struct delayed_work rpm_work;
 	const struct dell_smm_ops *ops;
 };
 
@@ -144,7 +168,15 @@ static uint fan_max;
 module_param(fan_max, uint, 0);
 MODULE_PARM_DESC(fan_max, "Maximum configurable fan speed (default: autodetect)");
 
-static bool disallow_fan_type_call, disallow_fan_support;
+static uint rpm_timeout = 30;
+module_param(rpm_timeout, uint, 0644);
+MODULE_PARM_DESC(rpm_timeout, "Seconds without fanN_target write (pwmN does not expire) until automatic fan control is restored (5-300, default: 30)");
+
+static uint rpm_max_temp = 80;
+module_param(rpm_max_temp, uint, 0644);
+MODULE_PARM_DESC(rpm_max_temp, "CPU temperature at which fans are forced to maximum speed while under RPM control (50-85, default: 80)");
+
+static bool disallow_fan_type_call, disallow_fan_support, rpm_control_supported;
 
 static unsigned int manual_fan, auto_fan;
 
@@ -441,16 +473,62 @@ static int i8k_enable_fan_auto_mode(const struct dell_smm_data *data, bool enabl
 }
 
 /*
+ * Has to be called before the firmware is told to stop controlling the fans, since
+ * it might do so even if the call reports an error.
+ */
+static void dell_smm_rpm_watch(struct dell_smm_data *data)
+{
+	if (!data->rpm_control)
+		return;
+
+	data->rpm_manual = true;
+	queue_delayed_work(system_freezable_wq, &data->rpm_work, DELL_SMM_RPM_POLL);
+}
+
+/*
  * Set the fan speed (off, low, high, ...).
  */
-static int i8k_set_fan(const struct dell_smm_data *data, u8 fan, int speed)
+static int i8k_set_fan(struct dell_smm_data *data, u8 fan, int speed)
 {
 	struct smm_regs regs = { .eax = I8K_SMM_SET_FAN, };
+	int ret;
 
 	if (disallow_fan_support)
 		return -EINVAL;
 
 	regs.ebx = fan | (speed << 8);
+
+	if (speed != I8K_FAN_AUTO)
+		dell_smm_rpm_watch(data);
+
+	ret = dell_smm_call(data->ops, &regs);
+	if (ret < 0)
+		return ret;
+
+	/* Returning a single fan to automatic mode affects all fans */
+	if (speed == I8K_FAN_AUTO) {
+		memset(data->rpm_target, 0, sizeof(data->rpm_target));
+		data->rpm_tripped = false;
+		data->rpm_manual = false;
+	} else if (fan < DELL_SMM_NO_FANS) {
+		data->rpm_target[fan] = 0;
+	}
+
+	return 0;
+}
+
+/*
+ * Set the fan target speed in RPM. This disables automatic control of all fans.
+ */
+static int i8k_set_fan_rpm(struct dell_smm_data *data, u8 fan, u16 rpm)
+{
+	struct smm_regs regs = {
+		.eax = I8K_SMM_SET_FAN,
+		.ebx = fan | (I8K_FAN_MODE_RPM << 8),
+		.ecx = rpm,
+	};
+
+	dell_smm_rpm_watch(data);
 
 	return dell_smm_call(data->ops, &regs);
 }
@@ -505,6 +583,288 @@ static int i8k_get_temp(const struct dell_smm_data *data, u8 sensor)
 		return -ENODATA;
 
 	return temp;
+}
+
+/*
+ * The firmware reports CPU temperatures which are up to 20 degrees too low under load,
+ * so get them from the CPUs.
+ */
+static int dell_smm_rpm_package_temp(void)
+{
+	int temp, ret, max = -ENODATA;
+	u32 target, status, high;
+	unsigned int cpu;
+
+	cpus_read_lock();
+
+	for_each_online_cpu(cpu) {
+		if (cpumask_first(topology_core_cpumask(cpu)) != cpu)
+			continue;
+
+		ret = rdmsr_safe_on_cpu(cpu, MSR_IA32_TEMPERATURE_TARGET, &target, &high);
+		if (!ret)
+			ret = rdmsr_safe_on_cpu(cpu, MSR_IA32_PACKAGE_THERM_STATUS, &status, &high);
+
+		if (ret) {
+			max = ret;
+			break;
+		}
+
+		temp = ((target >> 16) & 0xff) - ((status >> 16) & 0x7f);
+		if (temp <= 0) {
+			max = -ENODATA;
+			break;
+		}
+
+		max = max(max, temp);
+	}
+
+	cpus_read_unlock();
+
+	return max;
+}
+
+static int dell_smm_rpm_cpu_temp(const struct dell_smm_data *data)
+{
+	int i, temp, max;
+
+	max = dell_smm_rpm_package_temp();
+	if (max < 0)
+		return max;
+
+	for (i = 0; i < DELL_SMM_NO_TEMP; i++) {
+		if (data->temp_type[i] != I8K_TEMP_TYPE_CPU)
+			continue;
+
+		temp = i8k_get_temp(data, i);
+		if (temp < 0)
+			return temp;
+
+		max = max(max, temp);
+	}
+
+	return max;
+}
+
+static int dell_smm_rpm_temp_limit(void)
+{
+	return clamp(READ_ONCE(rpm_max_temp), 50U, 85U);
+}
+
+static bool dell_smm_rpm_expired(const struct dell_smm_data *data)
+{
+	int i;
+
+	if (!time_after(jiffies, data->rpm_deadline))
+		return false;
+
+	for (i = 0; i < DELL_SMM_NO_FANS; i++) {
+		if (data->rpm_target[i] && data->rpm_timed[i])
+			return true;
+	}
+
+	return false;
+}
+
+static int dell_smm_rpm_set_all(struct dell_smm_data *data, int speed)
+{
+	int i, err, ret = 0;
+
+	for (i = 0; i < DELL_SMM_NO_FANS; i++) {
+		if (!data->fan[i])
+			continue;
+
+		err = i8k_set_fan(data, i, speed);
+		if (err < 0)
+			ret = err;
+	}
+
+	return ret;
+}
+
+/* A single successful call is enough since it affects all fans */
+static int dell_smm_rpm_release(struct dell_smm_data *data)
+{
+	int err = dell_smm_rpm_set_all(data, I8K_FAN_AUTO);
+
+	return data->rpm_manual ? err : 0;
+}
+
+/*
+ * The firmware does not control the fans by itself while any fan speed is set,
+ * so force maximum speed if the CPU gets hot and let the firmware take over again
+ * once it has cooled down, if its temperature is unknown or if userspace dies.
+ */
+static void dell_smm_rpm_work(struct work_struct *work)
+{
+	struct dell_smm_data *data = container_of(to_delayed_work(work), struct dell_smm_data,
+						  rpm_work);
+	const char *reason = NULL;
+	int temp, limit, err;
+
+	mutex_lock(&data->i8k_mutex);
+
+	if (!data->rpm_manual)
+		goto out_unlock;
+
+	temp = dell_smm_rpm_cpu_temp(data);
+	limit = dell_smm_rpm_temp_limit();
+	if (temp < 0) {
+		reason = "CPU temperature is unavailable";
+	} else if (temp >= limit) {
+		if (!data->rpm_tripped) {
+			dev_warn(data->dev, "CPU is too hot (%d C), forcing maximum fan speed\n",
+				 temp);
+			data->rpm_tripped = true;
+		}
+
+		/* Repeat this every time in case something else changed the fan speed */
+		err = dell_smm_rpm_set_all(data, I8K_FAN_HIGH);
+		if (err < 0)
+			reason = "Failed to force maximum fan speed";
+	} else if (data->rpm_tripped) {
+		if (temp < limit - DELL_SMM_RPM_HYST)
+			reason = "CPU has cooled down";
+	} else if (dell_smm_rpm_expired(data)) {
+		reason = "Fan target was not refreshed";
+	}
+
+	if (reason) {
+		err = dell_smm_rpm_release(data);
+		if (!err) {
+			dev_warn(data->dev, "%s, restored automatic fan control\n", reason);
+			goto out_unlock;
+		}
+
+		dev_err_ratelimited(data->dev, "Failed to restore automatic fan control: %d\n",
+				    err);
+	}
+
+	queue_delayed_work(system_freezable_wq, &data->rpm_work, DELL_SMM_RPM_POLL);
+
+out_unlock:
+	mutex_unlock(&data->i8k_mutex);
+}
+
+static int dell_smm_rpm_min(const struct dell_smm_data *data, int channel)
+{
+	return data->fan_nominal_speed[channel][I8K_FAN_LOW] * data->i8k_fan_mult;
+}
+
+static int dell_smm_rpm_max(const struct dell_smm_data *data, int channel)
+{
+	return data->fan_nominal_speed[channel][I8K_FAN_HIGH] * data->i8k_fan_mult;
+}
+
+/* PWM values are mapped linearly to the range between the low and the high speed */
+static int dell_smm_pwm_to_rpm(const struct dell_smm_data *data, int channel, long pwm)
+{
+	int min = dell_smm_rpm_min(data, channel);
+
+	return min + DIV_ROUND_CLOSEST((dell_smm_rpm_max(data, channel) - min) *
+				       (int)clamp_val(pwm, 0, 255), 255);
+}
+
+static int dell_smm_rpm_to_pwm(const struct dell_smm_data *data, int channel, int rpm)
+{
+	int min = dell_smm_rpm_min(data, channel);
+
+	return DIV_ROUND_CLOSEST((rpm - min) * 255, dell_smm_rpm_max(data, channel) - min);
+}
+
+static int dell_smm_rpm_write(struct dell_smm_data *data, int channel, long val, bool timed)
+{
+	int temp, rpm, err;
+
+	rpm = clamp_val(val, dell_smm_rpm_min(data, channel), dell_smm_rpm_max(data, channel));
+
+	if (data->rpm_tripped)
+		return -EBUSY;
+
+	/* The firmware must not lose control if overheating cannot be detected */
+	temp = dell_smm_rpm_cpu_temp(data);
+	if (temp < 0)
+		return temp;
+
+	/* Setting a target restarts the fan regulation, so avoid doing this needlessly */
+	if (data->rpm_target[channel] != rpm ||
+	    i8k_get_fan_status(data, channel) == I8K_FAN_AUTO) {
+		err = i8k_set_fan_rpm(data, channel, rpm);
+		if (err < 0)
+			return err;
+
+		data->rpm_target[channel] = rpm;
+	}
+
+	data->rpm_timed[channel] = timed;
+	if (timed)
+		data->rpm_deadline = jiffies + clamp(READ_ONCE(rpm_timeout), 5U, 300U) * HZ;
+
+	return 0;
+}
+
+static void dell_smm_rpm_stop(void *param)
+{
+	struct dell_smm_data *data = param;
+	int err;
+
+	cancel_delayed_work_sync(&data->rpm_work);
+
+	mutex_lock(&data->i8k_mutex);
+	if (data->rpm_manual) {
+		err = dell_smm_rpm_release(data);
+		if (err < 0)
+			dev_err(data->dev, "Failed to restore automatic fan control: %d\n", err);
+	}
+	mutex_unlock(&data->i8k_mutex);
+}
+
+static bool dell_smm_rpm_usable(const struct dell_smm_data *data)
+{
+	const int *nominal;
+	int i;
+
+	/* The firmware of supported machines always uses RPM without a multiplier */
+	if (!rpm_control_supported || disallow_fan_support || data->ops != &i8k_smm_ops ||
+	    data->i8k_fan_max < I8K_FAN_HIGH || data->i8k_fan_mult != 1 ||
+	    !boot_cpu_has(X86_FEATURE_PTS))
+		return false;
+
+	for (i = 0; i < DELL_SMM_NO_FANS; i++) {
+		if (!data->fan[i])
+			continue;
+
+		nominal = data->fan_nominal_speed[i];
+		if (!nominal || nominal[I8K_FAN_LOW] <= 0 ||
+		    nominal[I8K_FAN_HIGH] <= nominal[I8K_FAN_LOW])
+			return false;
+	}
+
+	return dell_smm_rpm_cpu_temp(data) >= 0;
+}
+
+/* The fans might have been left in manual mode by a crashed kernel */
+static void dell_smm_rpm_init(struct dell_smm_data *data)
+{
+	int i, status;
+
+	mutex_lock(&data->i8k_mutex);
+
+	for (i = 0; i < DELL_SMM_NO_FANS; i++) {
+		if (!data->fan[i])
+			continue;
+
+		status = i8k_get_fan_status(data, i);
+		if (status == I8K_FAN_AUTO)
+			continue;
+
+		dev_warn(data->dev, "Fans are not in automatic mode, restoring it\n");
+		dell_smm_rpm_watch(data);
+		dell_smm_rpm_release(data);
+		break;
+	}
+
+	mutex_unlock(&data->i8k_mutex);
 }
 
 static int dell_smm_get_signature(const struct dell_smm_ops *ops, int req_fn)
@@ -841,9 +1201,13 @@ static umode_t dell_smm_is_visible(const void *drvdata, enum hwmon_sensor_types 
 			break;
 		case hwmon_fan_min:
 		case hwmon_fan_max:
-		case hwmon_fan_target:
 			if (data->fan_nominal_speed[channel])
 				return 0444;
+
+			break;
+		case hwmon_fan_target:
+			if (data->fan_nominal_speed[channel])
+				return data->rpm_control ? 0644 : 0444;
 
 			break;
 		default:
@@ -898,7 +1262,7 @@ static int dell_smm_read(struct device *dev, enum hwmon_sensor_types type, u32 a
 {
 	struct dell_smm_data *data = dev_get_drvdata(dev);
 	int mult = data->i8k_fan_mult;
-	int ret;
+	int ret, rpm;
 
 	switch (type) {
 	case hwmon_temp:
@@ -934,6 +1298,13 @@ static int dell_smm_read(struct device *dev, enum hwmon_sensor_types type, u32 a
 
 			return 0;
 		case hwmon_fan_target:
+			ret = READ_ONCE(data->rpm_target[channel]);
+			if (ret > 0) {
+				*val = ret;
+
+				return 0;
+			}
+
 			ret = i8k_get_fan_status(data, channel);
 			if (ret < 0)
 				return ret;
@@ -962,7 +1333,11 @@ static int dell_smm_read(struct device *dev, enum hwmon_sensor_types type, u32 a
 			if (ret > data->i8k_fan_max)
 				return -ENODATA;
 
-			*val = clamp_val(ret * data->i8k_pwm_mult, 0, 255);
+			rpm = READ_ONCE(data->rpm_target[channel]);
+			if (rpm > 0)
+				*val = dell_smm_rpm_to_pwm(data, channel, rpm);
+			else
+				*val = clamp_val(ret * data->i8k_pwm_mult, 0, 255);
 
 			return 0;
 		case hwmon_pwm_enable:
@@ -1042,9 +1417,31 @@ static int dell_smm_write(struct device *dev, enum hwmon_sensor_types type, u32 
 	int err;
 
 	switch (type) {
+	case hwmon_fan:
+		switch (attr) {
+		case hwmon_fan_target:
+			mutex_lock(&data->i8k_mutex);
+			err = dell_smm_rpm_write(data, channel, val, true);
+			mutex_unlock(&data->i8k_mutex);
+
+			return err;
+		default:
+			break;
+		}
+		break;
 	case hwmon_pwm:
 		switch (attr) {
 		case hwmon_pwm_input:
+			if (data->rpm_control && data->fan_nominal_speed[channel]) {
+				mutex_lock(&data->i8k_mutex);
+				err = dell_smm_rpm_write(data, channel,
+							 dell_smm_pwm_to_rpm(data, channel, val),
+							 false);
+				mutex_unlock(&data->i8k_mutex);
+
+				return err;
+			}
+
 			pwm = clamp_val(DIV_ROUND_CLOSEST(val, data->i8k_pwm_mult), 0,
 					data->i8k_fan_max);
 
@@ -1236,6 +1633,16 @@ static int dell_smm_init_hwmon(struct device *dev)
 		}
 	}
 
+	if (dell_smm_rpm_usable(data)) {
+		err = devm_add_action_or_reset(dev, dell_smm_rpm_stop, data);
+		if (err < 0)
+			return err;
+
+		data->rpm_control = true;
+		dell_smm_rpm_init(data);
+		dev_info(dev, "Enabling support for setting fan target speeds\n");
+	}
+
 	dell_smm_hwmon_dev = devm_hwmon_device_register_with_info(dev, "dell_smm", data,
 								  &dell_smm_chip_info, NULL);
 
@@ -1251,6 +1658,8 @@ static int dell_smm_init_data(struct device *dev, const struct dell_smm_ops *ops
 		return -ENOMEM;
 
 	mutex_init(&data->i8k_mutex);
+	INIT_DELAYED_WORK(&data->rpm_work, dell_smm_rpm_work);
+	data->dev = dev;
 	dev_set_drvdata(dev, data);
 
 	data->ops = ops;
@@ -1674,6 +2083,22 @@ static const struct dmi_system_id i8k_whitelist_fan_control[] __initconst = {
 };
 
 /*
+ * Machines where the firmware is known to implement I8K_FAN_MODE_RPM. Found by
+ * analyzing the BIOS image, so only match the BIOS version which was analyzed.
+ */
+static const struct dmi_system_id i8k_rpm_control_dmi_table[] __initconst = {
+	{
+		.ident = "Dell Precision T5610",
+		.matches = {
+			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
+			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "Precision T5610"),
+			DMI_EXACT_MATCH(DMI_BIOS_VERSION, "A17"),
+		},
+	},
+	{ }
+};
+
+/*
  * Legacy SMM backend driver.
  */
 static int __init dell_smm_probe(struct platform_device *pdev)
@@ -1693,10 +2118,26 @@ static int __init dell_smm_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void dell_smm_shutdown(struct platform_device *pdev)
+{
+	dell_smm_rpm_stop(platform_get_drvdata(pdev));
+}
+
+static int dell_smm_suspend(struct device *dev)
+{
+	dell_smm_rpm_stop(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dell_smm_pm_ops, dell_smm_suspend, NULL);
+
 static struct platform_driver dell_smm_driver = {
 	.driver		= {
 		.name	= KBUILD_MODNAME,
+		.pm	= pm_sleep_ptr(&dell_smm_pm_ops),
 	},
+	.shutdown	= dell_smm_shutdown,
 };
 
 static struct platform_device *dell_smm_device;
@@ -1783,6 +2224,8 @@ static void __init dell_smm_init_dmi(void)
 		if (!fan_max && config->fan_max)
 			fan_max = config->fan_max;
 	}
+
+	rpm_control_supported = dmi_check_system(i8k_rpm_control_dmi_table);
 
 	id = dmi_first_match(i8k_whitelist_fan_control);
 	if (id && id->driver_data) {
