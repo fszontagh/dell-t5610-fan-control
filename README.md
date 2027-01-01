@@ -55,8 +55,18 @@ model, the BIOS version and the `dmesg` output, so that the machine can be added
 | `fanN_target` (RPM) | Target speed. Has to be rewritten within 30 seconds, or all fans return to automatic. |
 | `pwmN_enable` | `2` returns **all** fans to automatic, `1` sets this fan to maximum speed. |
 
-On the tested machine `fan1` cools the front CPU, `fan2` the rear CPU, `fan3` is the front case fan
-and `fan4` the back case fan.
+Fan layout of the tested machine:
+
+| Channel | Fan |
+|---|---|
+| `fan1` | Front CPU |
+| `fan2` | Rear CPU |
+| `fan3` | Three front case fans on one cable |
+| `fan4` | Back case fan |
+
+`fan3` only reports one speed for all three front fans, so a failure of one of them may not be
+visible. Check from time to time that all of them are spinning. The fan of the power supply is not
+visible to the driver. The HDD fan connector was unused and disabled in the BIOS, so it is untested.
 
 ## Safety functions
 
