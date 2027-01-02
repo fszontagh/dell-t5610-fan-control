@@ -36,6 +36,7 @@ anything.
 - No limit for the target speed and no temperature override in manual mode was found, so the driver
   has to take care of both.
 - The current target cannot be read back, only the measured speed.
+- The T5610 has five fans. A fan which is not set by the driver stays at its last speed in manual mode.
 
 ## Measured
 

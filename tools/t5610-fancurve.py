@@ -11,7 +11,7 @@ import time
 # (CPU temperature in C, fan power in %): 0% is the fan's low speed, 100% its maximum
 CURVE = [(45, 20), (55, 30), (65, 50), (72, 100)]
 # Low speeds from the fan tables in the EC firmware
-LOW_RPM = {"fan1": 1000, "fan2": 1000, "fan3": 600, "fan4": 600}
+LOW_RPM = {"fan1": 1000, "fan2": 1000, "fan3": 600, "fan4": 600, "fan5": 600}
 INTERVAL = 3
 # Only slow down once the CPU is this much cooler, to avoid constant speed changes
 HYSTERESIS = 4

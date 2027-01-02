@@ -61,12 +61,13 @@ Fan layout of the tested machine:
 |---|---|
 | `fan1` | Front CPU |
 | `fan2` | Rear CPU |
-| `fan3` | Three front case fans on one cable |
-| `fan4` | Back case fan |
+| `fan3` | Front case fan, top |
+| `fan4` | Front case fan, middle |
+| `fan5` | Front case fan, bottom, towards the PCIe slots |
 
-`fan3` only reports one speed for all three front fans, so a failure of one of them may not be
-visible. Check from time to time that all of them are spinning. The fan of the power supply is not
-visible to the driver. The HDD fan connector was unused and disabled in the BIOS, so it is untested.
+The stock driver only supports four fans and does not show `fan5`. The fan of the power supply is
+not visible to the driver. The HDD fan connector was unused and disabled in the BIOS, so it is
+untested.
 
 ## Safety functions
 
@@ -119,7 +120,7 @@ series, and the stock driver is used. Fan curves then only switch between low an
 
 ## Fan curves
 
-With CoolerControl, assign a profile to **all four** fans. A fan without one stays at its last
+With CoolerControl, assign a profile to **all five** fans. A fan without one stays at its last
 speed while another fan is controlled. Let the curves reach 100% before 80C.
 
 `tools/t5610-fancurve.py` is a small alternative without dependencies. Do not run both.
